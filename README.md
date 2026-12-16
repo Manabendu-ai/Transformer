@@ -111,6 +111,52 @@ Expected output:
 torch.Size([2, 20, 100])
 ```
 
+## English-to-Italian Translation
+
+The project includes a complete translation pipeline in `translate.py`:
+
+- Loads tab-separated English/Italian sentence pairs
+- Builds separate source and target word vocabularies
+- Trains the Transformer with padding-aware negative log-likelihood loss
+- Saves a checkpoint containing model weights and vocabularies
+- Translates text with greedy autoregressive decoding
+
+### Train
+
+The bundled dataset is in `data/en_it.tsv`. Each line uses the format:
+
+```text
+English sentence<TAB>Italian sentence
+```
+
+Train with:
+
+```bash
+python translate.py train --epochs 100 --batch-size 8
+```
+
+The model uses CPU or CUDA automatically. The default checkpoint is `checkpoints/en_it.pt`.
+
+To train on a larger parallel dataset:
+
+```bash
+python translate.py train --data /path/to/pairs.tsv --epochs 20
+```
+
+### Translate
+
+```bash
+python translate.py translate "How are you?" --checkpoint checkpoints/en_it.pt
+```
+
+Translate several bundled examples:
+
+```bash
+python translate.py demo --checkpoint checkpoints/en_it.pt --count 10
+```
+
+The bundled corpus is intentionally small. It demonstrates the complete workflow but is not enough for production-quality translation. For better results, use a large English-Italian TSV dataset and increase model size and training epochs.
+
 ## Training Note
 
 During training, pass a shifted-right target sequence to `decode` and the original target labels to a cross-entropy or negative-log-likelihood loss over the projected log probabilities.

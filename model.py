@@ -1,6 +1,20 @@
+import math
+
 import torch
 import torch.nn as nn
-import math
+
+
+def build_padding_mask(tokens: torch.Tensor, pad_idx: int) -> torch.Tensor:
+    """Return a mask with shape (batch, 1, 1, seq_len)."""
+    return (tokens != pad_idx).unsqueeze(1).unsqueeze(2)
+
+
+def build_subsequent_mask(seq_len: int, device=None) -> torch.Tensor:
+    """Return a lower-triangular causal mask with shape (1, 1, seq_len, seq_len)."""
+    mask = torch.ones((seq_len, seq_len), dtype=torch.bool, device=device)
+    return torch.tril(mask).unsqueeze(0).unsqueeze(0)
+
+
 class InputEmbeddings(nn.Module):
 
     def __init__(self, d_model: int, vocab_size: int):
@@ -25,17 +39,18 @@ class PositionalEncoding(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
         # create a matrix of dimension : (seq_len, d_model)
-        self.pe = torch.zeros(seq_len, d_model)
+        pe = torch.zeros(seq_len, d_model)
         # create a vector of shape(seq_len , 1)
         position = torch.arange(0, seq_len, dtype=torch.float).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(-10000.0, )/ d_model))
-        # apply sin to even position
-        self.pe[:, 0::2] = torch.sin(position * div_term)
-        # apply cos to odd position
-        self.pe[:, 1::2] = torch.sin(position * div_term)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+        )
+        # apply sin to even positions and cos to odd positions
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
 
-        self.pe = self.pe.unsqueeze(0) # (1, seq_lem , d_model)
-        self.register_buffer(self.pe, 'pe')
+        pe = pe.unsqueeze(0) # (1, seq_len, d_model)
+        self.register_buffer('pe', pe)
 
 
     def forward(self, x):
@@ -48,17 +63,17 @@ class LayerNormalization(nn.Module):
     def __init__(self, eps: float = 10**-6) -> None:
         """
         In the LayerNormalization the mean and the variance of each batch is calculated independently of the other batches.
-        Then the values in the batch are updated with new value computed with the mean, variance, aplha and bias parameters.
+        Then the values in the batch are updated with the mean, variance, alpha and bias parameters.
         """
         super().__init__()
-        self.eps = eps # eps will provide a numerical stability and to avoid division by zero
-        self.aplha = nn.Parameter(torch.ones(1)) # Multiplied
-        self.bias = nn.Parameter(torch.ones(1)) # Additive
+        self.eps = eps # numerical stability for division by zero
+        self.alpha = nn.Parameter(torch.ones(1))
+        self.bias = nn.Parameter(torch.zeros(1))
 
 
     def forward(self, x):
-        mean = x.mean(dim =1, keepdim =True)
-        std = x.std(dim =1, keepdim =True)
+        mean = x.mean(dim=-1, keepdim=True)
+        std = x.std(dim=-1, keepdim=True, unbiased=False)
         return self.alpha * (x - mean) / (std + self.eps) + self.bias
 
 
@@ -101,7 +116,7 @@ class MultiHeadAttention(nn.Module):
 
         # applying mask before softmax
         if mask is not None:
-            attention_scores.masked_fill(mask == 0, -1e9)
+            attention_scores = attention_scores.masked_fill(mask == 0, -1e9)
         attention_scores = attention_scores.softmax(dim = -1) # (Batch, h, seq_len, seq_len)
         if dropout is not None:
             attention_scores = dropout(attention_scores)
@@ -122,7 +137,7 @@ class MultiHeadAttention(nn.Module):
         value = value.view(value.shape[0], value.shape[1], self.h, self.dk).transpose(1,2)
 
 
-        x, self.attention_scores = MultiHeadAttention(
+        x, self.attention_scores = MultiHeadAttention.attention(
             query, key, value, mask, self.dropout
         )
 
@@ -137,7 +152,7 @@ class ResidualConnection(nn.Module):
 
     def __init__(self, dropout: float):
         super().__init__()
-        self.dropout = dropout
+        self.dropout = nn.Dropout(dropout)
         self.norm = LayerNormalization()
 
     def forward(self, x, sublayer):
@@ -150,7 +165,9 @@ class EncoderBlock(nn.Module):
         super().__init__()
         self.self_attention_block = self_attention_block
         self.feed_forward_block = feed_forward_block
-        self.residual_connection = nn.ModuleList([ResidualConnection(dropout)] for _ in range(2))
+        self.residual_connection = nn.ModuleList(
+            [ResidualConnection(dropout) for _ in range(2)]
+        )
 
 
     def forward(self, x, src_mask):
@@ -179,13 +196,15 @@ class DecoderBlock(nn.Module):
         self.self_attention_block = self_attention_block
         self.cross_attention_block = cross_attention_block
         self.feed_forward_block = feed_forward_block
-        self.residual_connection = nn.ModuleList([ResidualConnection(dropout)] for _ in range(3))
+        self.residual_connection = nn.ModuleList(
+            [ResidualConnection(dropout) for _ in range(3)]
+        )
 
 
     def forward(self, x, encoder_output, src_mask, tar_mask):
         x = self.residual_connection[0](x, lambda x : self.self_attention_block(x, x, x, tar_mask))
-        x = self.residual_connection[1](x, lambda x : self.self_attention_block(x, encoder_output, encoder_output, src_mask))
-        x = self.residual_connection[2](x, self.residual_connection)
+        x = self.residual_connection[1](x, lambda x: self.cross_attention_block(x, encoder_output, encoder_output, src_mask))
+        x = self.residual_connection[2](x, self.feed_forward_block)
         return x
 
 class Decoder(nn.Module):
@@ -234,7 +253,7 @@ class Transformer(nn.Module):
 
     def encode(self, src, src_mask):
         src = self.src_emd(src)
-        src_mask = self.src_pos(src)
+        src = self.src_pos(src)
         return self.encoder(src, src_mask)
 
     def decode(self, encoder_output, src_mask, tar, tar_mask):
@@ -249,7 +268,7 @@ class Transformer(nn.Module):
 def build_transformer(src_vocab_size: int, tar_vocab_size: int,
                       src_seq_len: int, tar_seq_len: int,
                       d_model:int = 512, N: int = 6, h: int= 8,
-                      dropout:int = 0.1, dff:int = 2048
+                      dropout: float = 0.1, dff: int = 2048
     )->Transformer:
     src_emd= InputEmbeddings(d_model, src_vocab_size)
     tar_emd= InputEmbeddings(d_model, tar_vocab_size)
@@ -261,7 +280,7 @@ def build_transformer(src_vocab_size: int, tar_vocab_size: int,
     for _ in range(N):
         encoder_self_attention_block = MultiHeadAttention(d_model, h, dropout)
         feed_forward_block = FeedForwardBlock(d_model, dff, dropout)
-        encoder_block = EncoderBlock(d_model, encoder_self_attention_block, feed_forward_block, dropout)
+        encoder_block = EncoderBlock(encoder_self_attention_block, feed_forward_block, dropout)
         encoder_blocks.append(encoder_block)
 
 
@@ -270,12 +289,12 @@ def build_transformer(src_vocab_size: int, tar_vocab_size: int,
         decoder_self_attention_block = MultiHeadAttention(d_model, h, dropout)
         decoder_cross_attention_block = MultiHeadAttention(d_model, h, dropout)
         feed_forward_block = FeedForwardBlock(d_model, dff, dropout)
-        decoder_block = DecoderBlock(d_model, decoder_self_attention_block, decoder_cross_attention_block, feed_forward_block, dropout)
+        decoder_block = DecoderBlock(decoder_self_attention_block, decoder_cross_attention_block, feed_forward_block, dropout)
         decoder_blocks.append(decoder_block)
 
     # Create the encoder and decoder
-    encoder = Encoder(d_model, nn.ModuleList(encoder_blocks))
-    decoder = Decoder(d_model, nn.ModuleList(decoder_blocks))
+    encoder = Encoder(nn.ModuleList(encoder_blocks))
+    decoder = Decoder(nn.ModuleList(decoder_blocks))
     
     # Create the projection layer
     projection_layer = ProjectionLayer(d_model, tar_vocab_size)
